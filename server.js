@@ -191,6 +191,26 @@ async function claudeVersion(bin) {
   return info;
 }
 
+/** Optional flags only some Claude Code builds accept (an unknown one aborts the whole run). Probed once per binary: `claude -p <flag>`
+ *  with no input fails with "unknown option" when it is not supported, and with a missing-input error (no API call) when it is. */
+const flagCache = new Map();
+function flagSupported(resolved, flag) {
+  const key = `${resolved}\0${flag}`;
+  if (!flagCache.has(key)) {
+    flagCache.set(key, new Promise(resolve => {
+      const child = spawnBin(resolved, ['-p', flag, ...(flag === '--permission-prompts' ? ['none'] : [])], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      let out = '';
+      const timer = setTimeout(() => child.kill(), 15000);
+      const take = d => { out += d; };
+      child.stdout.on('data', take);
+      child.stderr.on('data', take);
+      child.on('error', () => { clearTimeout(timer); flagCache.delete(key); resolve(false); });
+      child.on('close', () => { clearTimeout(timer); resolve(!/unknown option/i.test(out)); });
+    }));
+  }
+  return flagCache.get(key);
+}
+
 function killTree(child) {
   if (!child || child.exitCode !== null || child.killed) return;
   if (IS_WIN) execFile('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }, () => {});
@@ -306,7 +326,9 @@ async function startRun(body) {
   if (opts.projectRun) await ensureProjectRepo(opts.cwd);
 
   const id = crypto.randomUUID();
-  const args = ['-p', '--output-format', 'stream-json', '--verbose', '--permission-prompts', 'none'];
+  const args = ['-p', '--output-format', 'stream-json', '--verbose'];
+  // Headless runs never prompt anyway (what needs approval is denied); the flag only exists in some Claude Code builds.
+  if (await flagSupported(resolved, '--permission-prompts')) args.push('--permission-prompts', 'none');
   let sysFile = null, settingsFile = null, agentsFile = null;
   // OS temp cleanup can remove the (usually empty) folder while the bridge keeps running.
   if (systemPrompt.trim() || opts.projectRun || opts.agents) await fsp.mkdir(TMP_DIR, { recursive: true });
@@ -327,7 +349,7 @@ async function startRun(body) {
     await fsp.writeFile(agentsFile, JSON.stringify(opts.agents), 'utf8');
     args.push('--agents', agentsFile);
   }
-  if (opts.forwardSubagents) args.push('--forward-subagent-text');
+  if (opts.forwardSubagents && await flagSupported(resolved, '--forward-subagent-text')) args.push('--forward-subagent-text');
   if (opts.model) args.push('--model', opts.model);
   if (opts.permissionMode) args.push('--permission-mode', opts.permissionMode);
   if (opts.effort) args.push('--effort', opts.effort);
